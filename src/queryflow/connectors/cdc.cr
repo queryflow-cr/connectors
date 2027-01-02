@@ -82,6 +82,9 @@ module QueryFlow
         end
       end
 
+      # Extracts row payload objects and their corresponding `ChangelogOp` values
+      # from a single parsed Debezium CDC `event`, unwrapping optional Kafka
+      # Connect `{"schema", "payload"}` envelopes.
       private def extract_event_rows(
         event : JSON::Any,
         rows : Array(JSON::Any),
@@ -268,7 +271,10 @@ module QueryFlow
         write_line(io, indent, parts.join(' '))
       end
 
+      # Unbounded `RecordBatchStream` that drains Debezium JSON strings from a
+      # live `Channel(String)` and decodes them into changelog batches.
       private class ChannelCdcStream < RecordBatchStream
+        # Output Arrow schema for decoded changelog batches.
         getter schema : Arrow::Schema
 
         @channel : Channel(String)
@@ -279,9 +285,14 @@ module QueryFlow
         @emitted = 0_i64
         @closed = Atomic(Bool).new(false)
 
+        # Creates a streaming channel CDC reader with the given batch size,
+        # optional row fetch limit, memory pool, and cancellation token.
         def initialize(@schema, @channel, @batch_size, @fetch, @pool, @cancellation)
         end
 
+        # Blocks until at least one CDC event arrives, coalesces up to
+        # `@batch_size` immediately available events, and returns the decoded
+        # changelog `RecordBatch` or `EndOfStream`.
         def next_message : StreamMessage
           loop do
             return EndOfStream.new if @closed.get || @cancellation.cancelled?
@@ -327,6 +338,7 @@ module QueryFlow
           end
         end
 
+        # Marks the stream closed, cancels its token, and closes the source channel.
         def close : Nil
           return if @closed.swap(true)
           @cancellation.cancel
@@ -334,7 +346,10 @@ module QueryFlow
         end
       end
 
+      # Bounded `RecordBatchStream` that replays an in-memory `Array(String)` of
+      # Debezium CDC JSON events and emits `Watermark::MAX` before closing.
       private class ReplayCdcStream < RecordBatchStream
+        # Output Arrow schema for decoded changelog batches.
         getter schema : Arrow::Schema
 
         @events : Array(String)
@@ -347,9 +362,12 @@ module QueryFlow
         @watermark_sent = false
         @closed = false
 
+        # Creates a bounded replay CDC stream over `@events`.
         def initialize(@schema, @events, @batch_size, @fetch, @pool, @cancellation)
         end
 
+        # Decodes the next chunk of up to `@batch_size` events, emitting
+        # `Watermark::MAX` once all events are exhausted and `EndOfStream` thereafter.
         def next_message : StreamMessage
           return EndOfStream.new if @closed || @cancellation.cancelled?
 
@@ -388,6 +406,7 @@ module QueryFlow
           EndOfStream.new
         end
 
+        # Marks the replay stream closed so subsequent polls return `EndOfStream`.
         def close : Nil
           @closed = true
         end

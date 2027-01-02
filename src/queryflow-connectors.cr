@@ -26,6 +26,8 @@ module QueryFlow
   module Connectors
   end
 
+  # Extends `QueryFlow::Session` with table registration helpers for NDJSON
+  # and multi-file partitioned `ListingTable` sources.
   class Session
     # Registers an NDJSON / JSONL / JSON-array table at `uri` (supports schema inference,
     # transparent Gzip/Zstd decompression, multiline JSON, malformed-row handling, and

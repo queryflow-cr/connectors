@@ -51,6 +51,8 @@ module QueryFlow
         end
       end
 
+      # Decodes a plain JSON or multi-line NDJSON payload string into a `RecordBatch`,
+      # falling back to parsing a single pretty-printed JSON object when needed.
       private def decode_json_payload(
         stripped : String,
         schema : Arrow::Schema,
@@ -73,6 +75,8 @@ module QueryFlow
         end
       end
 
+      # Decodes one or more newline-delimited or pretty-printed Debezium CDC JSON
+      # event strings into a changelog `RecordBatch`.
       private def decode_cdc_payload(
         stripped : String,
         schema : Arrow::Schema,
@@ -330,7 +334,11 @@ module QueryFlow
         write_line(io, indent, parts.join(' '))
       end
 
+      # Background-fiber `RecordBatchStream` that connects to an HTTP SSE endpoint,
+      # handles `Last-Event-ID` / `retry:` reconnections, and forwards decoded
+      # batches over a bounded channel.
       private class SseStream < RecordBatchStream
+        # Output Arrow schema of decoded SSE event batches.
         getter schema : Arrow::Schema
 
         @channel : Channel(StreamMessage)
@@ -341,6 +349,7 @@ module QueryFlow
         @close_ch = Channel(Nil).new(1)
         @done = Channel(Nil).new(1)
 
+        # Spawns the background SSE HTTP reader fiber using `context.execution_context`.
         def initialize(
           url : String,
           @schema : Arrow::Schema,
@@ -363,6 +372,8 @@ module QueryFlow
           end
         end
 
+        # Receives the next decoded `StreamMessage` from the background SSE fiber,
+        # re-raising any `StreamError` exception.
         def next_message : StreamMessage
           return EndOfStream.new if @closed.get
 
@@ -381,6 +392,8 @@ module QueryFlow
           msg
         end
 
+        # Cancels the SSE stream, closes the active `HTTP::Client`, drains queued
+        # batches, and waits for the background fiber to exit cleanly.
         def close : Nil
           return if @closed.swap(true)
 
@@ -399,6 +412,7 @@ module QueryFlow
           drain_channel
         end
 
+        # Safely closes and clears the active `HTTP::Client` under `@transport_mutex`.
         private def close_transport : Nil
           @transport_mutex.synchronize do
             @client.try do |c|
@@ -408,12 +422,15 @@ module QueryFlow
           end
         end
 
+        # Releases any buffered `Arrow::RecordBatch`es remaining in `@channel`.
         private def drain_channel : Nil
           while (queued = @channel.receive?)
             queued.release if queued.is_a?(Arrow::RecordBatch)
           end
         end
 
+        # Producer fiber loop that connects to `url`, parses incoming SSE events,
+        # decodes payloads, enforces `fetch`, and reconnects on transient errors.
         private def run_producer(
           url : String,
           format : PayloadFormat,
@@ -671,7 +688,10 @@ module QueryFlow
         write_line(io, indent, parts.join(' '))
       end
 
+      # Background-fiber `RecordBatchStream` that connects to a WebSocket endpoint
+      # and decodes incoming text/binary frames into Arrow batches.
       private class WebSocketStream < RecordBatchStream
+        # Output Arrow schema of decoded WebSocket message batches.
         getter schema : Arrow::Schema
 
         @channel : Channel(StreamMessage)
@@ -681,6 +701,7 @@ module QueryFlow
         @ws : HTTP::WebSocket? = nil
         @done = Channel(Nil).new(1)
 
+        # Spawns the background WebSocket reader fiber using `context.execution_context`.
         def initialize(
           url : String,
           @schema : Arrow::Schema,
@@ -699,6 +720,8 @@ module QueryFlow
           end
         end
 
+        # Receives the next decoded `StreamMessage` from the WebSocket reader fiber,
+        # re-raising any `StreamError` exception.
         def next_message : StreamMessage
           return EndOfStream.new if @closed.get
 
@@ -717,6 +740,8 @@ module QueryFlow
           msg
         end
 
+        # Cancels the WebSocket stream, closes the socket, drains buffered batches,
+        # and waits for the background fiber to exit cleanly.
         def close : Nil
           return if @closed.swap(true)
 
@@ -732,6 +757,7 @@ module QueryFlow
           drain_channel
         end
 
+        # Safely closes and clears the active `HTTP::WebSocket` under `@transport_mutex`.
         private def close_transport : Nil
           @transport_mutex.synchronize do
             @ws.try do |socket|
@@ -741,12 +767,15 @@ module QueryFlow
           end
         end
 
+        # Releases any buffered `Arrow::RecordBatch`es remaining in `@channel`.
         private def drain_channel : Nil
           while (queued = @channel.receive?)
             queued.release if queued.is_a?(Arrow::RecordBatch)
           end
         end
 
+        # Producer fiber loop that connects to the WebSocket `url`, decodes each
+        # received frame, enforces `fetch`, and forwards batches to `sender`.
         private def run_producer(
           url : String,
           format : PayloadFormat,

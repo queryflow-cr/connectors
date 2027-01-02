@@ -51,25 +51,43 @@ module QueryFlow
     # batch.release
     # ```
     class FastNdjsonBatchBuilder
+      # Column kind tag hoisted once per batch to avoid per-cell type dispatch.
       private enum ColKind : UInt8
+        # Signed 8-bit integer column.
         Int8
+        # Signed 16-bit integer column.
         Int16
+        # Signed 32-bit integer column.
         Int32
+        # 32-bit days-since-epoch date column.
         Date32
+        # Signed 64-bit integer column.
         Int64
+        # 64-bit epoch timestamp column.
         Timestamp
+        # 64-bit duration interval column.
         Duration
+        # Unsigned 8-bit integer column.
         Uint8
+        # Unsigned 16-bit integer column.
         Uint16
+        # Unsigned 32-bit integer column.
         Uint32
+        # Unsigned 64-bit integer column.
         Uint64
+        # 32-bit IEEE 754 floating-point column.
         Float32
+        # 64-bit IEEE 754 floating-point column.
         Float64
+        # Bit-packed boolean column.
         Boolean
+        # Variable-length UTF-8 string view column.
         Utf8View
+        # Nested `Struct` or `List` column built via `NestedJsonColumnBuilder`.
         Nested
       end
 
+      # Union of all concrete off-GC column builders managed by `FastNdjsonBatchBuilder`.
       private alias AnyBuilder = Arrow::PrimitiveArrayBuilder(Int8) |
                                  Arrow::PrimitiveArrayBuilder(Int16) |
                                  Arrow::PrimitiveArrayBuilder(Int32) |
@@ -289,6 +307,7 @@ module QueryFlow
         @builders.each(&.release)
       end
 
+      # Advances `pos` past any ASCII JSON whitespace characters (` `, `\t`, `\r`, `\n`).
       @[AlwaysInline]
       private def skip_ws(ptr : Pointer(UInt8), pos : Int32, len : Int32) : Int32
         while pos < len
@@ -299,6 +318,8 @@ module QueryFlow
         pos
       end
 
+      # Scans forward from `start` (after the opening `"`) to the closing quote of
+      # a JSON string, returning `{next_pos_after_quote, contained_escapes}`.
       @[AlwaysInline]
       private def scan_string_end(ptr : Pointer(UInt8), start : Int32, len : Int32) : {Int32, Bool}
         pos = start
@@ -318,10 +339,13 @@ module QueryFlow
         raise JSON::ParseException.new("Unterminated JSON string", 1, pos)
       end
 
+      # Unescapes a raw quoted JSON string slice using `JSON::PullParser`.
       private def decode_json_string(ptr : Pointer(UInt8), len : Int32) : String
         JSON::PullParser.new(String.new(ptr, len)).read_string
       end
 
+      # Looks up a JSON object key slice in the target schema, returning its
+      # zero-based column index or `-1` if the key is not projected.
       @[AlwaysInline]
       private def lookup_key(ptr : Pointer(UInt8), len : Int32) : Int32
         if map = @key_map
@@ -344,6 +368,7 @@ module QueryFlow
         -1
       end
 
+      # Scans a JSON numeric token starting at `start`, returning `{end_pos, is_float}`.
       @[AlwaysInline]
       private def scan_number_end(ptr : Pointer(UInt8), start : Int32, len : Int32) : {Int32, Bool}
         pos = start
@@ -363,6 +388,8 @@ module QueryFlow
         {pos, is_float}
       end
 
+      # Skips over an arbitrary JSON value (string, object, array, literal, or number)
+      # starting at `pos` and returns the byte offset immediately after it.
       private def skip_json_value(ptr : Pointer(UInt8), pos : Int32, len : Int32) : Int32
         b = ptr[pos]
         case b
@@ -403,6 +430,8 @@ module QueryFlow
         end
       end
 
+      # Parses the JSON value at `pos` into the scratch slot for `col_idx` and
+      # returns the byte offset immediately after the value.
       @[AlwaysInline]
       private def parse_field_value(col_idx : Int32, ptr : Pointer(UInt8), pos : Int32, len : Int32) : Int32
         b = ptr[pos]
@@ -487,6 +516,8 @@ module QueryFlow
         end
       end
 
+      # Parses a JSON number, string, or boolean at `pos` into a signed `Int64`
+      # and returns `{value, next_pos}`.
       @[AlwaysInline]
       private def parse_signed_int_value(ptr : Pointer(UInt8), pos : Int32, len : Int32) : {Int64, Int32}
         b = ptr[pos]
@@ -508,6 +539,8 @@ module QueryFlow
         end
       end
 
+      # Parses a non-negative JSON number, string, or boolean at `pos` into a
+      # `UInt64` and returns `{value, next_pos}`.
       @[AlwaysInline]
       private def parse_unsigned_int_value(ptr : Pointer(UInt8), pos : Int32, len : Int32) : {UInt64, Int32}
         b = ptr[pos]
@@ -532,6 +565,8 @@ module QueryFlow
         end
       end
 
+      # Parses a JSON number, string, or boolean at `pos` into a `Float64` and
+      # returns `{value, next_pos}`.
       @[AlwaysInline]
       private def parse_float_value(ptr : Pointer(UInt8), pos : Int32, len : Int32) : {Float64, Int32}
         b = ptr[pos]
@@ -552,6 +587,8 @@ module QueryFlow
         end
       end
 
+      # Parses a JSON boolean, integer, or string literal at `pos` into a `Bool`
+      # and returns `{value, next_pos}`.
       @[AlwaysInline]
       private def parse_bool_value(ptr : Pointer(UInt8), pos : Int32, len : Int32) : {Bool, Int32}
         b = ptr[pos]
@@ -580,6 +617,8 @@ module QueryFlow
         end
       end
 
+      # Parses a JSON integer or ISO-8601 date string at `pos` into a `Date32`
+      # days-since-epoch `Int32` and returns `{value, next_pos}`.
       private def parse_date32_value(ptr : Pointer(UInt8), pos : Int32, len : Int32) : {Int32, Int32}
         b = ptr[pos]
         if (b >= '0'.ord.to_u8 && b <= '9'.ord.to_u8) || b == '-'.ord.to_u8
@@ -596,6 +635,8 @@ module QueryFlow
         end
       end
 
+      # Parses a JSON integer or duration string at `pos` into a `Duration` `Int64`
+      # scaled to `dt`'s time unit and returns `{value, next_pos}`.
       private def parse_duration_value(ptr : Pointer(UInt8), pos : Int32, len : Int32, dt : Arrow::DataType) : {Int64, Int32}
         b = ptr[pos]
         if (b >= '0'.ord.to_u8 && b <= '9'.ord.to_u8) || b == '-'.ord.to_u8
@@ -613,6 +654,8 @@ module QueryFlow
         end
       end
 
+      # Parses a JSON integer or ISO-8601 timestamp string at `pos` into an epoch
+      # `Int64` scaled to `dt`'s time unit and returns `{value, next_pos}`.
       private def parse_timestamp_value(ptr : Pointer(UInt8), pos : Int32, len : Int32, dt : Arrow::DataType) : {Int64, Int32}
         b = ptr[pos]
         if (b >= '0'.ord.to_u8 && b <= '9'.ord.to_u8) || b == '-'.ord.to_u8
@@ -629,6 +672,8 @@ module QueryFlow
         end
       end
 
+      # Appends the staged single-row scratch values into every column builder and
+      # increments `@row_count`.
       @[AlwaysInline]
       private def commit_row : Nil
         i = 0
@@ -701,6 +746,7 @@ module QueryFlow
     # stream.close
     # ```
     class FastNdjsonBatchStream < RecordBatchStream
+      # Output Arrow schema of emitted batches.
       getter schema : Arrow::Schema
       # Number of malformed JSON records skipped when `on_error` is `:skip`.
       getter error_count : Int64 = 0_i64
@@ -760,6 +806,8 @@ module QueryFlow
         detect_array_mode
       end
 
+      # Parses up to `@batch_size` (or remaining `@fetch`) JSON objects into the
+      # next `Arrow::RecordBatch`, emitting `Watermark::MAX` and `EndOfStream` at EOF.
       def next_message : StreamMessage
         return EndOfStream.new if @closed
         if @cancel.cancelled?
@@ -813,6 +861,7 @@ module QueryFlow
         end
       end
 
+      # Closes the stream and its underlying decompressed `IO`.
       def close : Nil
         return if @closed
         @closed = true
@@ -822,6 +871,7 @@ module QueryFlow
         end
       end
 
+      # Emits `Watermark::MAX` once at EOF before closing and returning `EndOfStream`.
       private def finish_stream : StreamMessage
         unless @wm_sent
           @wm_sent = true
@@ -831,6 +881,7 @@ module QueryFlow
         EndOfStream.new
       end
 
+      # Skips leading whitespace and enables JSON array mode if the first byte is `[`.
       private def detect_array_mode : Nil
         return if @eof
         if @is_memory
@@ -866,6 +917,8 @@ module QueryFlow
         end
       end
 
+      # Compacts unread bytes to the start of `@read_buf`, doubles the buffer if
+      # full, and reads the next chunk from `@io`.
       private def refill_buffer : Nil
         io = @io
         unless io
@@ -1045,6 +1098,8 @@ module QueryFlow
         end
       end
 
+      # Returns `{ptr, len}` for the next newline-delimited line in memory or
+      # `@read_buf`, or `nil` at EOF.
       private def next_line_slice : {Pointer(UInt8), Int32}?
         if @is_memory
           total = @slice.size

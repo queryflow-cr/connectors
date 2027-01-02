@@ -355,6 +355,8 @@ module QueryFlow
         end
       end
 
+      # Parses exactly `count` ASCII decimal digits from `ptr`, returning `nil` if
+      # any byte is not `'0'..'9'`.
       @[AlwaysInline]
       private def parse_fixed_digits(ptr : Pointer(UInt8), count : Int32) : Int32?
         acc = 0
@@ -432,6 +434,8 @@ module QueryFlow
         @validity.release
       end
 
+      # Grows the bit-packed value buffer to hold at least `needed_bits` entries,
+      # preserving existing bits and releasing the old buffer.
       private def ensure_val_capacity(needed_bits : Int32) : Nil
         return if needed_bits <= @val_cap_bits
         new_bits = Math.max(needed_bits, @val_cap_bits * 2)
@@ -703,6 +707,8 @@ module QueryFlow
         Arrow::Schema.new(fields)
       end
 
+      # Infers an `Arrow::DataType` for column `col_idx` from sample `{value, was_quoted}`
+      # rows, treating unquoted empty cells or `null_vals` as NULL and quoted `""` as `Utf8View`.
       private def infer_column_type_v2(
         rows : Array(Array({String, Bool})),
         col_idx : Int32,
@@ -758,25 +764,42 @@ module QueryFlow
     # stream.close
     # ```
     class FastCsvBatchStream < RecordBatchStream
+      # Output Arrow schema of emitted batches.
       getter schema : Arrow::Schema
       # Count of malformed rows skipped when `CsvOptions#malformed_mode` is `CsvMalformedMode::Skip`.
       getter skipped_rows : Int64 = 0_i64
 
+      # Column kind tag hoisted once per stream to avoid per-cell type dispatch.
       private enum ColKind : UInt8
+        # Signed 8-bit integer column.
         Int8
+        # Signed 16-bit integer column.
         Int16
+        # Signed 32-bit integer column.
         Int32
+        # Signed 64-bit integer column.
         Int64
+        # Unsigned 8-bit integer column.
         Uint8
+        # Unsigned 16-bit integer column.
         Uint16
+        # Unsigned 32-bit integer column.
         Uint32
+        # Unsigned 64-bit integer column.
         Uint64
+        # 32-bit IEEE 754 floating-point column.
         Float32
+        # 64-bit IEEE 754 floating-point column.
         Float64
+        # Bit-packed boolean column.
         Boolean
+        # Variable-length UTF-8 string view column.
         Utf8View
+        # 32-bit days-since-epoch date column.
         Date32
+        # 64-bit epoch timestamp column.
         Timestamp
+        # 64-bit duration interval column.
         Duration
       end
 
@@ -897,6 +920,8 @@ module QueryFlow
         end
       end
 
+      # Pulls the next parsed `Arrow::RecordBatch` of up to `@batch_size` (or
+      # remaining `@fetch`) rows, emitting `Watermark::MAX` and `EndOfStream` at EOF.
       def next_message : StreamMessage
         return EndOfStream.new if @closed
         if @cancel.cancelled?
@@ -927,6 +952,7 @@ module QueryFlow
         batch
       end
 
+      # Closes the stream and its underlying decompressed `IO`.
       def close : Nil
         return if @closed
         @closed = true
@@ -936,6 +962,7 @@ module QueryFlow
         end
       end
 
+      # Emits `Watermark::MAX` once at EOF before closing and returning `EndOfStream`.
       private def finish_stream : StreamMessage
         unless @wm_sent
           @wm_sent = true
@@ -945,6 +972,8 @@ module QueryFlow
         EndOfStream.new
       end
 
+      # Compacts unread bytes to the start of `@read_buf`, doubles the buffer if
+      # full, and reads the next chunk from `@io`.
       private def refill_buffer : Nil
         io = @io
         unless io
@@ -972,6 +1001,7 @@ module QueryFlow
         end
       end
 
+      # Advances past a single raw newline-terminated physical line (used for `skip_rows`).
       private def skip_one_physical_line : Nil
         if @is_memory
           total = @slice.size
@@ -1173,6 +1203,7 @@ module QueryFlow
         end
       end
 
+      # Returns `true` if every byte in `[ptr, ptr + len)` is ASCII whitespace.
       @[AlwaysInline]
       private def line_blank?(ptr : Pointer(UInt8), len : Int32) : Bool
         i = 0
@@ -1183,6 +1214,7 @@ module QueryFlow
         true
       end
 
+      # Returns `true` if a comment prefix character is configured and matches `ptr[0]`.
       @[AlwaysInline]
       private def is_comment?(ptr : Pointer(UInt8), len : Int32) : Bool
         c = @comment
@@ -1190,6 +1222,7 @@ module QueryFlow
         ptr[0] == c
       end
 
+      # Returns `true` if `[ptr, ptr + len)` exactly equals any configured `null_values` token.
       @[AlwaysInline]
       private def matches_null_value?(ptr : Pointer(UInt8), len : Int32) : Bool
         return false if @null_values.empty?
@@ -1201,6 +1234,7 @@ module QueryFlow
         false
       end
 
+      # Union of all concrete off-GC column builders used during batch construction.
       private alias AnyBuilder = Arrow::PrimitiveArrayBuilder(Int8) |
                                  Arrow::PrimitiveArrayBuilder(Int16) |
                                  Arrow::PrimitiveArrayBuilder(Int32) |
@@ -1216,13 +1250,20 @@ module QueryFlow
 
       # Staged row slot for atomic row validation in `CsvMalformedMode::Skip` mode.
       private struct StagedField
+        # Whether this projected column was present in the current CSV record.
         property present : Bool = false
+        # Whether the raw field was enclosed in quote characters.
         property quoted : Bool = false
+        # Pointer to the field's unescaped bytes (either in-place or inside `owned`).
         property ptr : Pointer(UInt8) = Pointer(UInt8).null
+        # Byte length of the field value at `ptr`.
         property len : Int32 = 0
+        # Owned byte copy used when unescaping quoted fields.
         property owned : Bytes = Bytes.empty
       end
 
+      # Reads and parses up to `max_rows` logical CSV records into a single
+      # `Arrow::RecordBatch`, returning `nil` if no data rows remain.
       private def read_next_batch(max_rows : Int32) : Arrow::RecordBatch?
         init_cap = Math.min(max_rows, 8_192)
         builders = Array(AnyBuilder).new(@num_out_cols)
@@ -1407,6 +1448,9 @@ module QueryFlow
         end
       end
 
+      # Atomically parses, validates, and commits a single CSV record in
+      # `CsvMalformedMode::Skip` mode, returning `false` without mutating any
+      # builder if any field fails to parse or cast.
       private def parse_row_staged(
         line_ptr : Pointer(UInt8),
         line_len : Int32,
@@ -1608,6 +1652,7 @@ module QueryFlow
         true
       end
 
+      # Appends a SQL NULL entry to any concrete column `builder`.
       @[AlwaysInline]
       private def append_null(builder : AnyBuilder) : Nil
         case builder
@@ -1626,6 +1671,8 @@ module QueryFlow
         end
       end
 
+      # Parses a raw CSV cell `[ptr, ptr + len)` according to `kind` and `dt` and
+      # appends the typed value (or NULL) to `builder`.
       @[AlwaysInline]
       private def append_field(
         builder : AnyBuilder,
@@ -1710,6 +1757,8 @@ module QueryFlow
         end
       end
 
+      # Strips leading and trailing ASCII whitespace from `[ptr, ptr + len)`,
+      # returning the trimmed `{sub_ptr, sub_len}` without allocation.
       @[AlwaysInline]
       private def trim_ascii(ptr : Pointer(UInt8), len : Int32) : {Pointer(UInt8), Int32}
         s = 0
@@ -1781,6 +1830,8 @@ module QueryFlow
         written
       end
 
+      # Writes CSV header (if enabled) and all batches from `stream` to an
+      # uncompressed `io`, releasing each batch and returning total rows written.
       private def write_stream_uncompressed(
         stream : RecordBatchStream,
         io : IO,
@@ -1818,6 +1869,8 @@ module QueryFlow
         written_rows
       end
 
+      # Formats physical row `r` of `batch` as a single CSV line into `io`,
+      # unwrapping `ConstantArray`s and quoting empty strings as `""`.
       private def write_row_v2(io : IO, batch : Arrow::RecordBatch, r : Int32, delim : Char, quote : Char) : Nil
         fields = batch.schema.fields
         batch.columns.each_with_index do |raw_col, c_idx|
@@ -1867,6 +1920,8 @@ module QueryFlow
         io << '\n'
       end
 
+      # Writes `text` to `io`, enclosing in `quote` and doubling embedded quotes
+      # whenever `text` contains `delim`, `quote`, `\n`, or `\r`.
       private def write_cell_v2(io : IO, text : String, delim : Char, quote : Char) : Nil
         if text.includes?(delim) || text.includes?(quote) || text.includes?('\n') || text.includes?('\r')
           io << quote

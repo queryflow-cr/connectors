@@ -44,15 +44,19 @@ module QueryFlow
     # :nodoc:
     @[Link("zstd", pkg_config: "libzstd")]
     lib LibConnectorZstd
+      # Opaque pointer to a native `ZSTD_DStream` decompression context.
       alias DStream = Void*
+      # Opaque pointer to a native `ZSTD_CStream` compression context.
       alias CStream = Void*
 
+      # Native `ZSTD_inBuffer` descriptor passed to streaming Zstd calls.
       struct InBuffer
         src : Void*
         size : LibC::SizeT
         pos : LibC::SizeT
       end
 
+      # Native `ZSTD_outBuffer` descriptor passed to streaming Zstd calls.
       struct OutBuffer
         dst : Void*
         size : LibC::SizeT
@@ -112,6 +116,8 @@ module QueryFlow
         @in_buf = Bytes.new(in_sz)
       end
 
+      # Decompresses bytes from the underlying stream into `slice`, returning
+      # the number of decompressed bytes written (`0` at EOF).
       def read(slice : Bytes) : Int32
         check_open
         return 0 if slice.empty? || @eof
@@ -161,14 +167,18 @@ module QueryFlow
         out_buf.pos.to_i32
       end
 
+      # Always raises `IO::Error` because `ZstdReaderIO` is read-only.
       def write(slice : Bytes) : Nil
         raise IO::Error.new("ZstdReaderIO is read-only")
       end
 
+      # Returns `true` if this reader has been closed.
       def closed? : Bool
         @closed
       end
 
+      # Frees the native `ZSTD_DStream` and closes the underlying `@io` if
+      # `@sync_close` is enabled.
       def close : Nil
         return if @closed
         @closed = true
@@ -213,10 +223,13 @@ module QueryFlow
         @out_buf = Bytes.new(out_sz)
       end
 
+      # Always raises `IO::Error` because `ZstdWriterIO` is write-only.
       def read(slice : Bytes) : Int32
         raise IO::Error.new("ZstdWriterIO is write-only")
       end
 
+      # Compresses `slice` through the Zstd stream and writes any produced frame
+      # bytes to the underlying `@io`.
       def write(slice : Bytes) : Nil
         check_open
         return if slice.empty?
@@ -241,10 +254,13 @@ module QueryFlow
         end
       end
 
+      # Returns `true` if this writer has been closed.
       def closed? : Bool
         @closed
       end
 
+      # Finishes the active Zstd frame, flushes remaining compressed bytes to
+      # `@io`, frees the native `ZSTD_CStream`, and optionally closes `@io`.
       def close : Nil
         return if @closed
         @closed = true

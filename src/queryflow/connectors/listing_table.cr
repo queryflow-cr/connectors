@@ -278,10 +278,14 @@ module QueryFlow
         @schema = Arrow::Schema.new(all_fields)
       end
 
+      # Returns `Boundedness::Bounded` because a listing table scans a finite set of files.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Marks pure Hive partition predicates as `FilterPushdown::Inexact` (used for
+      # file-level pruning while preserving residual filtering) and all other
+      # predicates as `FilterPushdown::Unsupported`.
       def supports_filter_pushdown(filters : Array(LogicalExpr)) : Array(FilterPushdown)
         part_set = @partition_columns.map(&.[0]).to_set
         filters.map do |f|
@@ -320,6 +324,8 @@ module QueryFlow
         )
       end
 
+      # Resolves the effective `IOFormat::CsvOptions`, propagating the table-level
+      # `@compression` override when the CSV options specify `FileCompression::Auto`.
       private def effective_csv_options : IOFormat::CsvOptions
         if @csv_options.compression.auto? && !@compression.auto?
           IOFormat::CsvOptions.new(
@@ -340,6 +346,8 @@ module QueryFlow
         end
       end
 
+      # Returns `true` if `expr` references only Hive partition columns in
+      # `part_set` via supported comparisons, `IN` lists, or boolean `AND`/`OR`.
       private def pure_partition_filter?(expr : LogicalExpr, part_set : Set(String)) : Bool
         return false if part_set.empty?
         case expr
@@ -364,6 +372,8 @@ module QueryFlow
         end
       end
 
+      # Filters `files` down to only those whose extracted Hive partition values
+      # satisfy all partition predicates in `filters`.
       private def prune_files(files : Array(PartitionedFile), filters : Array(LogicalExpr)) : Array(PartitionedFile)
         return files if filters.empty? || @partition_columns.empty?
         part_types = {} of String => Arrow::DataType
@@ -374,6 +384,8 @@ module QueryFlow
         end
       end
 
+      # Evaluates a single logical filter expression against `pf`'s Hive partition
+      # values, returning `true` conservatively when a predicate cannot be pruned.
       private def eval_partition_filter?(
         pf : PartitionedFile,
         expr : LogicalExpr,
@@ -435,6 +447,7 @@ module QueryFlow
         end
       end
 
+      # Reverses a comparison operator when swapping literal and column operands.
       private def flip_cmp(op : BinaryOp) : BinaryOp
         case op
         when .lt?  then BinaryOp::Gt
@@ -445,6 +458,8 @@ module QueryFlow
         end
       end
 
+      # Compares a raw Hive partition string value `raw` parsed as `dt` against
+      # literal `lit`, returning `-1`, `0`, `1`, or `nil` if incomparable.
       private def compare_partition_val(raw : String, dt : Arrow::DataType, lit : ScalarValue) : Int32?
         case dt.kind
         when .int8?, .int16?, .int32?, .int64?
@@ -548,6 +563,8 @@ module QueryFlow
         Partitioning::Unknown.new(@partitions)
       end
 
+      # Scales this scan to up to `target_partitions` parallel file shards when
+      # scanning multiple files without a global row `fetch` limit.
       def with_target_partitions(target_partitions : Int32) : ExecutionPlan
         if @partitions == 1 && @fetch.nil? && @files.size > 1 && target_partitions > 1
           eff = Math.min(target_partitions, @files.size)
@@ -636,6 +653,7 @@ module QueryFlow
     # via `FastCsvBatchStream` or `FastNdjsonBatchStream`, and appending Hive partition
     # columns as zero-copy `ConstantArray`s.
     class ListingBatchStream < RecordBatchStream
+      # Output Arrow schema of emitted batches (projected data + partition columns).
       getter schema : Arrow::Schema
 
       @store : IOStore::ObjectStore
@@ -699,6 +717,9 @@ module QueryFlow
         @file_proj_schema = @file_schema.project(@file_proj_indices)
       end
 
+      # Pulls the next `Arrow::RecordBatch` across the shard's files, attaching
+      # Hive partition columns as `ConstantArray`s and emitting `Watermark::MAX`
+      # followed by `EndOfStream` when finished.
       def next_message : StreamMessage
         return EndOfStream.new if @closed
         if @cancel.cancelled?
@@ -741,6 +762,7 @@ module QueryFlow
         end
       end
 
+      # Closes the stream and any currently open per-file reader.
       def close : Nil
         return if @closed
         @closed = true
@@ -750,6 +772,8 @@ module QueryFlow
         end
       end
 
+      # Closes the active file stream and emits `Watermark::MAX` once before
+      # transitioning to `EndOfStream`.
       private def finish_stream : StreamMessage
         if s = @cur_stream
           @cur_stream = nil
@@ -763,6 +787,8 @@ module QueryFlow
         EndOfStream.new
       end
 
+      # Opens the appropriate format-specific batch stream (`FastNdjsonBatchStream`
+      # or `FastCsvBatchStream`) for `pf` with remaining row budget `rem_fetch`.
       private def open_file_stream(pf : PartitionedFile, rem_fetch : Int64?) : RecordBatchStream
         eff_fmt = @format.resolve(pf.path)
         case eff_fmt
@@ -795,6 +821,8 @@ module QueryFlow
         end
       end
 
+      # Combines projected data columns from `file_batch` with synthesized
+      # `ConstantArray` Hive partition columns for `pf`, releasing `file_batch`.
       private def attach_partition_columns(file_batch : Arrow::RecordBatch, pf : PartitionedFile) : Arrow::RecordBatch
         rc = file_batch.row_count
         n_file_cols = @file_schema.size
@@ -822,6 +850,8 @@ module QueryFlow
         end
       end
 
+      # Materializes a length-`len` `Arrow::ConstantArray` for a Hive partition
+      # column value `raw` typed as `dt`.
       private def build_partition_const_col(raw : String?, dt : Arrow::DataType, len : Int32) : Arrow::ColumnArray
         unit_arr : Arrow::ColumnArray = case dt.kind
         when .int8?

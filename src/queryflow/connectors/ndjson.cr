@@ -91,33 +91,58 @@ module QueryFlow
 
       # Column writer kind hoisted once per batch for zero-overhead NDJSON serialization.
       private enum WriteColKind : UInt8
+        # Signed 8-bit integer column.
         Int8
+        # Signed 16-bit integer column.
         Int16
+        # Signed 32-bit integer column.
         Int32
+        # 32-bit days-since-epoch date column formatted as ISO-8601.
         Date32
+        # Signed 64-bit integer column.
         Int64
+        # 64-bit epoch timestamp column formatted as ISO-8601.
         Timestamp
+        # Unsigned 8-bit integer column.
         Uint8
+        # Unsigned 16-bit integer column.
         Uint16
+        # Unsigned 32-bit integer column.
         Uint32
+        # Unsigned 64-bit integer column.
         Uint64
+        # 32-bit floating-point column.
         Float32
+        # 64-bit floating-point column.
         Float64
+        # Boolean column.
         Boolean
+        # UTF-8 string view column.
         Utf8View
+        # Nested `StructArray` column.
         Struct
+        # Nested `ListArray` column.
         List
+        # Unsupported column type fallback.
         Fallback
       end
 
+      # Pre-computed per-column serialization metadata hoisted once per `RecordBatch`.
       private struct WriteColSpec
+        # Unwrapped underlying `Arrow::ColumnArray`.
         getter col : Arrow::ColumnArray
+        # Logical Arrow data type of the column.
         getter dt : Arrow::DataType
+        # Hoisted `WriteColKind` dispatch tag.
         getter kind : WriteColKind
+        # Pre-encoded JSON key prefix (`{"name":` or `,"name":`).
         getter prefix : Bytes
+        # Whether the source column was wrapped in an `Arrow::ConstantArray`.
         getter? is_const : Bool
+        # Whether the column has a non-nil validity bitmap.
         getter? has_nulls : Bool
 
+        # Creates a hoisted `WriteColSpec` for a single column in a batch.
         def initialize(
           @col : Arrow::ColumnArray,
           @dt : Arrow::DataType,
@@ -129,6 +154,7 @@ module QueryFlow
         end
       end
 
+      # Builds hoisted `WriteColSpec` descriptors for every column in `batch`.
       private def build_write_specs(batch : Arrow::RecordBatch) : Array(WriteColSpec)
         fields = batch.schema.fields
         cols = batch.columns
@@ -169,6 +195,8 @@ module QueryFlow
         end
       end
 
+      # Writes a signed 64-bit integer as base-10 ASCII directly into `buf`
+      # without heap allocations.
       @[AlwaysInline]
       private def write_i64_ascii(buf : IO::Memory, val : Int64) : Nil
         tmp = uninitialized UInt8[24]
@@ -192,6 +220,8 @@ module QueryFlow
         buf.write(tmp.to_slice[pos, 24 - pos])
       end
 
+      # Writes an unsigned 64-bit integer as base-10 ASCII directly into `buf`
+      # without heap allocations.
       @[AlwaysInline]
       private def write_u64_ascii(buf : IO::Memory, val : UInt64) : Nil
         tmp = uninitialized UInt8[24]
@@ -210,6 +240,7 @@ module QueryFlow
         buf.write(tmp.to_slice[pos, 24 - pos])
       end
 
+      # Writes `bytes` as a properly escaped, double-quoted JSON string into `buf`.
       @[AlwaysInline]
       private def write_json_string_bytes(buf : IO::Memory, bytes : Bytes) : Nil
         buf.write_byte('"'.ord.to_u8)
@@ -255,6 +286,8 @@ module QueryFlow
       # :nodoc:
       EMPTY_OBJ_NL = "{}\n".to_slice
 
+      # Serializes a single physical row `phys_row` into `buf` as a newline-terminated
+      # JSON object using hoisted `specs`.
       @[AlwaysInline]
       private def write_fast_row(buf : IO::Memory, specs : Array(WriteColSpec), phys_row : Int32) : Nil
         if specs.empty?
@@ -564,6 +597,8 @@ module QueryFlow
         infer_schema(samples)
       end
 
+      # Infers an `Arrow::DataType` from a single parsed `JSON::Any::Type` value,
+      # recursively handling arrays (`List`) and objects (`Struct`).
       private def infer_json_type(raw : JSON::Any::Type) : Arrow::DataType
         case raw
         when Bool    then Arrow::DataType.boolean
@@ -594,6 +629,9 @@ module QueryFlow
         end
       end
 
+      # Merges two inferred `Arrow::DataType`s, widening `Int64` + `Float64` to
+      # `Float64`, recursively merging `List`/`Struct` types, and falling back to
+      # `Utf8View` on incompatible types.
       private def merge_inferred_types(
         existing : Arrow::DataType?,
         incoming : Arrow::DataType,
@@ -642,6 +680,8 @@ module QueryFlow
         Arrow::DataType.utf8_view
       end
 
+      # Extracts the raw `JSON::Any::Type` for `key` from JSON object `obj`, or `nil`
+      # if absent or not a hash.
       private def extract_field(obj : JSON::Any, key : String) : JSON::Any::Type
         hash = obj.as_h?
         return nil unless hash
@@ -777,6 +817,8 @@ module QueryFlow
         end
       end
 
+      # Builds a primitive `Arrow::PrimitiveArray(T)` from `values`, yielding each
+      # non-nil raw JSON value to the conversion block.
       private def build_prim_from_values(
         type : T.class,
         values : Array(JSON::Any?),
@@ -802,6 +844,7 @@ module QueryFlow
         end
       end
 
+      # Builds an off-GC `Arrow::ColumnArray` for field `key` of type `dt` from `objects`.
       private def build_column(
         objects : Array(JSON::Any),
         key : String,
@@ -874,6 +917,8 @@ module QueryFlow
         end
       end
 
+      # Builds a primitive integer/temporal `Arrow::PrimitiveArray(T)` for field `key`
+      # from `objects`, yielding each non-nil value to the coercion block.
       private def build_int_column(
         type : T.class,
         objects : Array(JSON::Any),
@@ -900,6 +945,8 @@ module QueryFlow
         end
       end
 
+      # Builds a primitive floating-point `Arrow::PrimitiveArray(T)` for field `key`
+      # from `objects`, yielding each non-nil value to the coercion block.
       private def build_float_column(
         type : T.class,
         objects : Array(JSON::Any),
@@ -926,6 +973,7 @@ module QueryFlow
         end
       end
 
+      # Coerces a parsed JSON scalar value into a signed `Int64`, raising `CastError` on failure.
       private def coerce_i64(raw : JSON::Any::Type) : Int64
         case raw
         when Int64   then raw
@@ -937,6 +985,7 @@ module QueryFlow
         end
       end
 
+      # Coerces a non-negative parsed JSON scalar value into a `UInt64`, raising `CastError` on failure.
       private def coerce_u64(raw : JSON::Any::Type) : UInt64
         case raw
         when Int64
@@ -952,6 +1001,7 @@ module QueryFlow
         end
       end
 
+      # Coerces a parsed JSON scalar value into a `Float64`, raising `CastError` on failure.
       private def coerce_f64(raw : JSON::Any::Type) : Float64
         case raw
         when Float64 then raw
@@ -963,6 +1013,7 @@ module QueryFlow
         end
       end
 
+      # Coerces a parsed JSON boolean, integer, or string into a `Bool`, raising `CastError` on failure.
       private def coerce_bool(raw : JSON::Any::Type) : Bool
         case raw
         when Bool  then raw
@@ -977,6 +1028,7 @@ module QueryFlow
         end
       end
 
+      # Coerces a parsed JSON integer or ISO-8601 date string into a `Date32` `Int32`.
       private def coerce_date32(raw : JSON::Any::Type) : Int32
         case raw
         when Int64   then raw.to_i32
@@ -986,6 +1038,7 @@ module QueryFlow
         end
       end
 
+      # Coerces a parsed JSON integer or duration string into a `Duration` `Int64` for `dt`.
       private def coerce_duration(raw : JSON::Any::Type, dt : Arrow::DataType) : Int64
         case raw
         when Int64   then raw
@@ -998,6 +1051,7 @@ module QueryFlow
         end
       end
 
+      # Coerces a parsed JSON integer or ISO-8601 timestamp string into an epoch `Int64` for `dt`.
       private def coerce_timestamp(raw : JSON::Any::Type, dt : Arrow::DataType) : Int64
         case raw
         when Int64   then raw
@@ -1202,6 +1256,7 @@ module QueryFlow
         write_line(io, indent, parts.join(' '))
       end
 
+      # Reads a bounded NDJSON file line by line and sends parsed batches to `sender`.
       private def execute_bounded(
         sender : StreamSender,
         store : IOStore::ObjectStore,
@@ -1241,6 +1296,8 @@ module QueryFlow
         sender.send(Watermark::MAX) unless sender.cancelled?
       end
 
+      # Continuously polls `store` for newly appended bytes at `path`, parsing
+      # complete lines into batches and forwarding them to `sender`.
       private def execute_tail(
         sender : StreamSender,
         store : IOStore::ObjectStore,
